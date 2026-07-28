@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2021-2025 Trin Contributors
 // SPDX-License-Identifier: MIT
 
+pub mod beacon_config;
 pub mod constants;
 pub mod header_validator;
 pub mod historical_roots;
@@ -8,6 +9,7 @@ pub mod merkle;
 pub mod post_capella_types;
 
 // Re-export commonly used types
+pub use beacon_config::BeaconConfig;
 pub use header_validator::{HeaderValidator, PostCapellaProof};
 
 use alloy_consensus::Header;
