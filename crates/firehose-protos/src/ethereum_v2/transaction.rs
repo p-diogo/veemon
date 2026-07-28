@@ -234,17 +234,11 @@ impl TryFrom<&TransactionTrace> for Signature {
     fn try_from(trace: &TransactionTrace) -> Result<Self, Self::Error> {
         use EcdsaComponent::*;
 
-        // Extract the R value from the trace and ensure it's a valid 32-byte array.
-        let r_bytes: [u8; 32] = trace.r.as_slice().try_into().map_err(|_| {
-            Self::Error::TraceSignatureInvalid(R.to_string(), hex::encode(&trace.r))
-        })?;
-        let r = U256::from_be_bytes(r_bytes);
-
-        // Extract the S value from the trace and ensure it's a valid 32-byte array.
-        let s_bytes: [u8; 32] = trace.s.as_slice().try_into().map_err(|_| {
-            Self::Error::TraceSignatureInvalid(S.to_string(), hex::encode(&trace.s))
-        })?;
-        let s = U256::from_be_bytes(s_bytes);
+        // R and S are big-endian integers that may be shorter than 32 bytes,
+        // because the producer strips their leading zero bytes. See
+        // `ecdsa_component_to_u256`.
+        let r = ecdsa_component_to_u256(&trace.r, R)?;
+        let s = ecdsa_component_to_u256(&trace.s, S)?;
 
         // Extract the Y parity from the V value.
         let odd_y_parity = trace.parity()?;
@@ -541,6 +535,39 @@ mod tests {
     }
 
     #[test]
+    fn signature_accepts_scalars_shorter_than_32_bytes() {
+        // Firehose emits `r` and `s` as Go big.Int bytes with leading zeros
+        // stripped, so a scalar below 2^248 arrives short. Mainnet block
+        // 25,634,473 contains such a transaction at index 118; rejecting it made
+        // the whole block fail to verify.
+        let trace = TransactionTrace {
+            r: vec![0x07; 31],
+            s: vec![0x09; 30],
+            v: vec![27],
+            ..Default::default()
+        };
+
+        let signature = Signature::try_from(&trace).unwrap();
+
+        assert_eq!(signature.r(), U256::from_be_slice(&[0x07; 31]));
+        assert_eq!(signature.s(), U256::from_be_slice(&[0x09; 30]));
+    }
+
+    #[test]
+    fn signature_rejects_scalars_longer_than_32_bytes() {
+        let trace = TransactionTrace {
+            r: vec![0x07; 33],
+            s: vec![0x09; 32],
+            v: vec![27],
+            ..Default::default()
+        };
+
+        let error = Signature::try_from(&trace).unwrap_err();
+
+        assert!(matches!(error, ProtosError::TraceSignatureInvalid(_, _)));
+    }
+
+    #[test]
     fn test_transaction_trace_conversion() {
         // Test each `TxType` case with representative data
 
@@ -752,6 +779,148 @@ mod tests {
                 "expected successful conversion for {expected_name}"
             );
         }
+    }
+
+    /// A well-formed authorization tuple with a multi-byte chain id, an `r`
+    /// short enough that Firehose's leading-zero trimming makes it 31 bytes,
+    /// and a full-width `s`.
+    fn set_code_authorization() -> SetCodeAuthorization {
+        SetCodeAuthorization {
+            discarded: false,
+            // 11155111 (Sepolia) = 0x00AA36A7, big-endian, leading zero trimmed.
+            chain_id: vec![0xaa, 0x36, 0xa7],
+            address: vec![0x03; 20],
+            nonce: 42,
+            v: 1,
+            r: vec![0x07; 31],
+            s: vec![0x09; 32],
+            authority: None,
+        }
+    }
+
+    #[test]
+    fn set_code_authorization_conversion() {
+        let auth = set_code_authorization();
+
+        let signed = SignedAuthorization::try_from(&auth).unwrap();
+
+        assert_eq!(signed.chain_id, U256::from(11_155_111u64));
+        assert_eq!(signed.address, Address::from_slice(&[0x03; 20]));
+        assert_eq!(signed.nonce, 42);
+        assert_eq!(signed.y_parity(), 1);
+        // A 31-byte `r` is a 31-byte big-endian integer, not a left-shifted one.
+        assert_eq!(signed.r(), U256::from_be_slice(&[0x07; 31]));
+        assert_eq!(signed.s(), U256::from_be_slice(&[0x09; 32]));
+    }
+
+    #[test]
+    fn set_code_authorization_conversion_keeps_discarded_entries() {
+        // `discarded` records that the chain ignored the tuple during execution.
+        // The transaction envelope still commits to it, so conversion must not
+        // treat it differently from an applied authorization.
+        let applied = set_code_authorization();
+        let discarded = SetCodeAuthorization {
+            discarded: true,
+            ..set_code_authorization()
+        };
+
+        let from_applied = SignedAuthorization::try_from(&applied).unwrap();
+        let from_discarded = SignedAuthorization::try_from(&discarded).unwrap();
+
+        assert_eq!(from_applied, from_discarded);
+    }
+
+    #[test]
+    fn set_code_authorization_conversion_tolerates_empty_authority() {
+        // Upstream leaves `authority` empty when it cannot be recovered. It is
+        // convenience metadata, not part of the signed tuple.
+        let auth = SetCodeAuthorization {
+            authority: Some(Vec::new()),
+            ..set_code_authorization()
+        };
+
+        assert!(SignedAuthorization::try_from(&auth).is_ok());
+    }
+
+    #[test]
+    fn set_code_authorization_conversion_rejects_malformed_address() {
+        // Upstream did not populate `address` on the chains where EIP-7702 first
+        // activated. Reconstruction is impossible without it, and silently using
+        // a zero address would yield a wrong transaction root.
+        let auth = SetCodeAuthorization {
+            address: Vec::new(),
+            ..set_code_authorization()
+        };
+
+        let error = SignedAuthorization::try_from(&auth).unwrap_err();
+
+        assert!(matches!(
+            error,
+            ProtosError::SetCodeAuthorizationInvalid(_)
+        ));
+    }
+
+    #[test]
+    fn set_code_authorization_conversion_rejects_oversized_signature() {
+        let auth = SetCodeAuthorization {
+            r: vec![0x01; 33],
+            ..set_code_authorization()
+        };
+
+        let error = SignedAuthorization::try_from(&auth).unwrap_err();
+
+        assert!(matches!(error, ProtosError::TraceSignatureInvalid(_, _)));
+    }
+
+    #[test]
+    fn eip7702_envelope_conversion() {
+        let trace = TransactionTrace {
+            r#type: Type::TrxTypeSetCode as i32,
+            nonce: 1,
+            max_fee_per_gas: Some(BigInt {
+                bytes: vec![0, 0, 1],
+            }),
+            max_priority_fee_per_gas: Some(BigInt { bytes: vec![0, 1] }),
+            gas_limit: 21000,
+            to: Address::from_slice(&[0x02; 20]).to_vec(),
+            value: Some(BigInt {
+                bytes: vec![0, 0, 5],
+            }),
+            input: vec![0x01, 0x02, 0x03],
+            calls: vec![Call::default()],
+            set_code_authorizations: vec![set_code_authorization()],
+            r: vec![0; 32],
+            s: vec![0; 32],
+            v: vec![27],
+            hash: vec![0; 32],
+            ..Default::default()
+        };
+
+        let envelope = EthereumTxEnvelope::try_from(&trace).unwrap();
+
+        assert!(matches!(envelope, EthereumTxEnvelope::Eip7702(_)));
+
+        let tx = Transaction::try_from(&trace).unwrap();
+        match tx {
+            Transaction::Eip7702(tx) => {
+                assert_eq!(tx.authorization_list.len(), 1);
+                assert_eq!(tx.to, Address::from_slice(&[0x02; 20]));
+            }
+            _ => panic!("Expected Eip7702 transaction"),
+        }
+    }
+
+    #[test]
+    fn set_code_trace_maps_to_eip7702_tx_type() {
+        let trace = TransactionTrace {
+            r#type: Type::TrxTypeSetCode as i32,
+            ..Default::default()
+        };
+
+        assert_eq!(
+            reth_primitives::TxType::try_from(&trace).unwrap(),
+            reth_primitives::TxType::Eip7702
+        );
     }
 
     #[test]
