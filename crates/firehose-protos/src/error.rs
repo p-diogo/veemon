@@ -78,6 +78,10 @@ pub enum ProtosError {
     #[error("Invalid log topic: {0}")]
     LogTopicInvalid(String),
 
+    /// Invalid EIP-7702 set-code authorization tuple.
+    #[error("Invalid set-code authorization: {0}")]
+    SetCodeAuthorizationInvalid(String),
+
     /// Missing signed Beacon block header message.
     #[error("Null SignedBeaconBlockHeader Message")]
     SignedBeaconBlockHeaderMessageMissing,

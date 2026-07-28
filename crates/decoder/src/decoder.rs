@@ -363,6 +363,9 @@ fn decode_block_from_bytes(
 /// constructs a [`BlockHeader`] for each block found in the file. The resulting [`BlockHeader`] structs
 /// are returned as a `Vec<BlockHeader>`. This is useful for transforming raw block data from Parquet
 /// format into the format expected by the FirehoseProtos system.
+// `total_difficulty` is deprecated upstream but still populated, and the
+// protobuf struct literal below must name every field.
+#[allow(deprecated)]
 pub fn parquet_to_headers(file: File) -> Result<Vec<BlockHeader>, parquet::errors::ParquetError> {
     let reader = SerializedFileReader::new(file)?;
 
@@ -409,7 +412,10 @@ pub fn parquet_to_headers(file: File) -> Result<Vec<BlockHeader>, parquet::error
             blob_gas_used: None,
             excess_blob_gas: None,
             // TODO: does the RPC endpoints provide this data?
-            parent_beacon_root: vec![],
+            parent_beacon_root: None,
+            // requests_hash (EIP-7685) and slot_number are not present in parquet headers
+            requests_hash: None,
+            slot_number: None,
         };
 
         bheaders.push(bheader);

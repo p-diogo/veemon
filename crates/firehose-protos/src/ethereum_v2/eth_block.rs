@@ -63,12 +63,12 @@ impl TryFrom<&Block> for Header {
         };
         let blob_gas_used = block_header.blob_gas_used;
         let excess_blob_gas = block_header.excess_blob_gas;
-        let parent_beacon_block_root = match block_header.parent_beacon_root.is_empty() {
-            true => None,
-            false => Some(FixedBytes::from_slice(
-                block_header.parent_beacon_root.as_slice(),
-            )),
-        };
+        // `parent_beacon_root` and `requests_hash` are `optional bytes` upstream, but
+        // producers that predate the optional marker emit an empty byte string for
+        // "absent". Treat both spellings as absent: a zero-length value is never a
+        // valid 32-byte root, and mapping it to `Some` would corrupt the header hash.
+        let parent_beacon_block_root = optional_root(&block_header.parent_beacon_root);
+        let requests_hash = optional_root(&block_header.requests_hash);
 
         Ok(Header {
             parent_hash,
@@ -91,9 +91,17 @@ impl TryFrom<&Block> for Header {
             blob_gas_used,
             excess_blob_gas,
             parent_beacon_block_root,
-            requests_hash: None,
+            requests_hash,
         })
     }
+}
+
+/// Maps an `optional bytes` header root to `Some` only when it carries data.
+fn optional_root(bytes: &Option<Vec<u8>>) -> Option<FixedBytes<32>> {
+    bytes
+        .as_deref()
+        .filter(|root| !root.is_empty())
+        .map(FixedBytes::from_slice)
 }
 
 fn decode_block<M>(response: M) -> Result<Block, ProtosError>

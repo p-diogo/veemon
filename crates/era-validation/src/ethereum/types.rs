@@ -205,6 +205,9 @@ impl From<&ExtHeaderRecord> for HeaderRecord {
 impl TryFrom<&Block> for ExtHeaderRecord {
     type Error = EraValidationError;
 
+    // Upstream deprecated `total_difficulty` but still populates it, and the
+    // pre-merge accumulator's HeaderRecord is defined in terms of it.
+    #[allow(deprecated)]
     fn try_from(block: &Block) -> Result<Self, Self::Error> {
         let header: &BlockHeader =
             block

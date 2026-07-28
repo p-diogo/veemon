@@ -4,8 +4,11 @@
 
 use std::fmt::Display;
 
-use alloy_consensus::{EthereumTxEnvelope, Signed, TxEip1559, TxEip2930, TxEip4844, TxLegacy};
+use alloy_consensus::{
+    EthereumTxEnvelope, Signed, TxEip1559, TxEip2930, TxEip4844, TxEip7702, TxLegacy,
+};
 use alloy_eip2930::{AccessList, AccessListItem};
+use alloy_eip7702::{Authorization, SignedAuthorization};
 use alloy_primitives::{
     hex, Address, Bytes, ChainId, FixedBytes, Signature, TxKind, Uint, B256, U128, U256,
 };
@@ -14,7 +17,10 @@ use tracing::debug;
 
 use crate::error::ProtosError;
 
-use super::{transaction_trace::Type, BigInt, CallType, TransactionReceipt, TransactionTrace};
+use super::{
+    transaction_trace::Type, BigInt, CallType, SetCodeAuthorization, TransactionReceipt,
+    TransactionTrace,
+};
 
 impl From<Type> for TxType {
     fn from(tx_type: Type) -> Self {
@@ -26,6 +32,7 @@ impl From<Type> for TxType {
             TrxTypeAccessList => Eip2930,
             TrxTypeDynamicFee => Eip1559,
             TrxTypeBlob => Eip4844,
+            TrxTypeSetCode => Eip7702,
             TrxTypeArbitrumDeposit => unimplemented!(),
             TrxTypeArbitrumUnsigned => unimplemented!(),
             TrxTypeArbitrumContract => unimplemented!(),
@@ -34,8 +41,75 @@ impl From<Type> for TxType {
             TrxTypeArbitrumInternal => unimplemented!(),
             TrxTypeArbitrumLegacy => unimplemented!(),
             TrxTypeOptimismDeposit => unimplemented!(),
+            TrxTypePolygonStateSync => unimplemented!(),
         }
     }
+}
+
+impl TryFrom<&SetCodeAuthorization> for SignedAuthorization {
+    type Error = ProtosError;
+
+    /// Rebuilds the signed EIP-7702 authorization tuple that was included in the
+    /// transaction's signing payload.
+    ///
+    /// Every authorization in the trace is reconstructed as listed, including
+    /// entries whose [`SetCodeAuthorization::discarded`] flag is set: `discarded`
+    /// and `authority` record what the chain did with the tuple during execution,
+    /// while the transaction envelope commits to the raw signed list. Dropping
+    /// discarded entries here would change the transaction hash.
+    fn try_from(auth: &SetCodeAuthorization) -> Result<Self, Self::Error> {
+        let chain_id = U256::try_from_be_slice(auth.chain_id.as_slice()).ok_or_else(|| {
+            ProtosError::SetCodeAuthorizationInvalid(format!(
+                "chain_id is not a valid 32-byte big-endian integer: {}",
+                hex::encode(&auth.chain_id)
+            ))
+        })?;
+
+        // Upstream notes that `address` was not populated on the chains where
+        // EIP-7702 first activated (Holesky, Sepolia, BSC, Arbitrum Sepolia).
+        // Without it the authorization tuple cannot be reconstructed, so refuse
+        // rather than substituting a zero address that would silently produce a
+        // wrong transaction root.
+        if auth.address.len() != Address::len_bytes() {
+            return Err(ProtosError::SetCodeAuthorizationInvalid(format!(
+                "address must be {} bytes, got {}: {}",
+                Address::len_bytes(),
+                auth.address.len(),
+                hex::encode(&auth.address)
+            )));
+        }
+        let address = Address::from_slice(auth.address.as_slice());
+
+        let r = ecdsa_component_to_u256(&auth.r, EcdsaComponent::R)?;
+        let s = ecdsa_component_to_u256(&auth.s, EcdsaComponent::S)?;
+
+        let y_parity = u8::try_from(auth.v).map_err(|_| {
+            ProtosError::SetCodeAuthorizationInvalid(format!("v does not fit in a u8: {}", auth.v))
+        })?;
+
+        Ok(SignedAuthorization::new_unchecked(
+            Authorization {
+                chain_id,
+                address,
+                nonce: auth.nonce,
+            },
+            y_parity,
+            r,
+            s,
+        ))
+    }
+}
+
+/// Reads a big-endian ECDSA scalar that may be shorter than 32 bytes.
+///
+/// Firehose derives these from Go `big.Int` values, and both
+/// `BigIntFromNative` and `BigIntFromEthUint256` strip leading zero bytes, so a
+/// scalar below 2^248 arrives shorter than 32 bytes. Requiring exactly 32 would
+/// reject otherwise valid signatures.
+fn ecdsa_component_to_u256(bytes: &[u8], component: EcdsaComponent) -> Result<U256, ProtosError> {
+    U256::try_from_be_slice(bytes).ok_or_else(|| {
+        ProtosError::TraceSignatureInvalid(component.to_string(), hex::encode(bytes))
+    })
 }
 
 /// Ethereum mainnet chain ID.
@@ -246,10 +320,24 @@ impl TryFrom<&TransactionTrace> for Transaction {
                 max_fee_per_blob_gas: get_u128_or_default(&trace.blob_gas_fee_cap)?,
                 input,
             }),
-            // The StreamingFast Ethereum Firehose block protobuf definition does not include
-            // the `access_list` entry for this type, which distinguishes it from the
-            // `Eip1559` type.
-            TxType::Eip7702 => unimplemented!(),
+            TxType::Eip7702 => Transaction::Eip7702(TxEip7702 {
+                chain_id: CHAIN_ID,
+                nonce,
+                gas_limit,
+                max_fee_per_gas: get_u128_or_default(&trace.max_fee_per_gas)?,
+                max_priority_fee_per_gas: get_u128_or_default(&trace.max_priority_fee_per_gas)?,
+                // EIP-7702 transactions cannot create contracts, so the recipient
+                // is always an address rather than a `TxKind`.
+                to: Address::try_from(trace)?,
+                value,
+                access_list: AccessList::try_from(trace)?,
+                authorization_list: trace
+                    .set_code_authorizations
+                    .iter()
+                    .map(SignedAuthorization::try_from)
+                    .collect::<Result<Vec<_>, _>>()?,
+                input,
+            }),
         };
 
         Ok(transaction)
@@ -298,10 +386,8 @@ impl TryFrom<&TransactionTrace> for EthereumTxEnvelope<TxEip4844> {
             Transaction::Eip4844(tx) => {
                 EthereumTxEnvelope::Eip4844(Signed::new_unchecked(tx, signature, hash))
             }
-            Transaction::Eip7702(_) => {
-                return Err(ProtosError::TxTypeConversion(
-                    "Eip7702 not supported".to_string(),
-                ));
+            Transaction::Eip7702(tx) => {
+                EthereumTxEnvelope::Eip7702(Signed::new_unchecked(tx, signature, hash))
             }
         };
 
