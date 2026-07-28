@@ -160,8 +160,11 @@ def build_trace(tx, receipt):
         access_list=build_access_list(tx.get("accessList")),
         index=h2i(tx["transactionIndex"]),
         hash=h2b(tx["hash"]),
-        # TransactionTraceStatus: SUCCEEDED = 1, FAILED = 2.
-        status=1 if h2i(receipt["status"]) == 1 else 2,
+        # TransactionTraceStatus: SUCCEEDED = 1, FAILED = 2. Pre-Byzantium
+        # receipts carry a post-state root instead of a status and JSON-RPC omits
+        # the field; the pre-Byzantium receipt encoding does not read success
+        # either, so the value cannot affect the receipts root there.
+        status=1 if h2i(receipt.get("status", "0x1")) == 1 else 2,
         receipt=build_receipt(receipt),
         # veemon reads only calls[0].call_type, to tell a contract creation from
         # a plain call. The full internal call tree is not needed to rebuild the

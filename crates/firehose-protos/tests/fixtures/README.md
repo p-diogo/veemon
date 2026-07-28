@@ -46,7 +46,11 @@ same assertions against a block captured from a real Firehose endpoint. It is
 | File | Chain | Block | Contents |
 |---|---|---|---|
 | `mainnet_pectra_25634473.binpb` | Ethereum mainnet | 25,634,473 | post-Pectra; 122 txs — 18 legacy, 1 EIP-2930, 99 EIP-1559, 1 EIP-4844, 3 EIP-7702 |
-| `sepolia_11371000.binpb` | Sepolia | see `sepolia_fixture.rs` | non-mainnet chain id, EIP-155 legacy + typed txs |
+| `sepolia_11371756.binpb` | Sepolia | 11,371,756 | 47 txs — 6 EIP-155 legacy (four-byte `v`), 37 EIP-1559, 4 EIP-4844; deliberately no EIP-7702 |
+| `mainnet_pre_byzantium_4369999.binpb` | Ethereum mainnet | 4,369,999 | the last pre-Byzantium block; 22 legacy txs whose receipts use the pre-Byzantium encoding |
+
+Used by `../block_verification.rs` (Pectra) and `../chain_config_verification.rs`
+(Sepolia and the pre-Byzantium boundary).
 
 ## Regenerating
 
