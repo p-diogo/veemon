@@ -1,7 +1,10 @@
 // SPDX-FileCopyrightText: 2024- Semiotic AI, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-use super::{Block, BlockHeader, TransactionReceipt, TransactionTrace};
+use super::{
+    chain_config::ChainConfig, transaction::envelope_from_trace, Block, BlockHeader,
+    TransactionReceipt, TransactionTrace,
+};
 use alloy_consensus::{
     proofs::{calculate_transaction_root, ordered_trie_root_with_encoder},
     EthereumTxEnvelope, Header, TxEip4844,
@@ -161,13 +164,19 @@ impl Block {
     /// See the [receipt_root.rs](../../../firehose-protos-examples/examples/receipt_root.rs) example for a usage example.
     ///
     pub fn calculate_receipt_root(&self) -> Result<B256, ProtosError> {
+        self.calculate_receipt_root_with(&ChainConfig::mainnet())
+    }
+
+    /// Calculates the trie receipt root using `cfg` to decide the receipt
+    /// encoding, which differs before and after Byzantium.
+    pub fn calculate_receipt_root_with(&self, cfg: &ChainConfig) -> Result<B256, ProtosError> {
         let receipts = self.full_receipts()?;
-        let encoder = self.full_receipt_encoder();
+        let encoder = self.full_receipt_encoder(cfg);
         Ok(ordered_trie_root_with_encoder(&receipts, encoder))
     }
 
-    fn calculate_transaction_root(&self) -> Result<FixedBytes<32>, ProtosError> {
-        let transactions = self.transaction_traces_to_signed_transactions()?;
+    fn calculate_transaction_root(&self, cfg: &ChainConfig) -> Result<FixedBytes<32>, ProtosError> {
+        let transactions = self.transaction_traces_to_signed_transactions(cfg)?;
         Ok(calculate_transaction_root(&transactions))
     }
 
@@ -202,8 +211,8 @@ impl Block {
     ///
     /// A function that encodes a [`FullReceipt`] into an RLP format, writing the result to a mutable `Vec<u8>`.
     ///
-    fn full_receipt_encoder(&self) -> fn(&FullReceipt, &mut Vec<u8>) {
-        if self.is_pre_byzantium() {
+    fn full_receipt_encoder(&self, cfg: &ChainConfig) -> fn(&FullReceipt, &mut Vec<u8>) {
+        if cfg.is_pre_byzantium(self.number) {
             |r: &FullReceipt, out: &mut Vec<u8>| r.encode_pre_byzantium_receipt(out)
         } else {
             |r: &FullReceipt, out: &mut Vec<u8>| r.encode_byzantium_and_later_receipt(out)
@@ -215,16 +224,19 @@ impl Block {
         self.header.as_ref().ok_or(ProtosError::BlockHeaderMissing)
     }
 
-    fn is_pre_byzantium(&self) -> bool {
-        const BYZANTIUM_FORK_BLOCK: u64 = 4_370_000;
-
-        self.number < BYZANTIUM_FORK_BLOCK
-    }
-
     /// Checks if the receipt root calculated using [`Self::calculate_receipt_root`] matches
     /// the block header's receipt root field.
+    ///
+    /// Assumes mainnet; use [`Self::receipt_root_is_verified_with`] for any
+    /// other network.
     pub fn receipt_root_is_verified(&self) -> bool {
-        let computed_root = match self.calculate_receipt_root() {
+        self.receipt_root_is_verified_with(&ChainConfig::mainnet())
+    }
+
+    /// Checks the receipt root against the header, encoding receipts as `cfg`'s
+    /// network requires at this block height.
+    pub fn receipt_root_is_verified_with(&self, cfg: &ChainConfig) -> bool {
+        let computed_root = match self.calculate_receipt_root_with(cfg) {
             Ok(computed_root) => computed_root,
             Err(e) => {
                 error!("Failed to calculate receipt root: {e}");
@@ -243,17 +255,27 @@ impl Block {
 
     fn transaction_traces_to_signed_transactions(
         &self,
+        cfg: &ChainConfig,
     ) -> Result<Vec<EthereumTxEnvelope<TxEip4844>>, ProtosError> {
         self.transaction_traces
             .iter()
-            .map(EthereumTxEnvelope::try_from)
+            .map(|trace| envelope_from_trace(trace, cfg))
             .collect()
     }
 
     /// Checks if the transaction root matches the block header's transactions root.
     /// Returns `true` if they match, `false` otherwise.
+    ///
+    /// Assumes mainnet; use [`Self::transaction_root_is_verified_with`] for any
+    /// other network.
     pub fn transaction_root_is_verified(&self) -> bool {
-        let tx_root = match self.calculate_transaction_root() {
+        self.transaction_root_is_verified_with(&ChainConfig::mainnet())
+    }
+
+    /// Checks the transaction root against the header, rebuilding transactions
+    /// as they were signed on `cfg`'s network.
+    pub fn transaction_root_is_verified_with(&self, cfg: &ChainConfig) -> bool {
+        let tx_root = match self.calculate_transaction_root(cfg) {
             Ok(tx_root) => tx_root,
             Err(e) => {
                 error!("Failed to calculate transaction root: {e}");

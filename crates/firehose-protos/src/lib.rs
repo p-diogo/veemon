@@ -17,7 +17,10 @@ mod bstream {
 pub use bstream::v1::Block as BstreamBlock;
 pub use error::ProtosError;
 pub use ethereum_v2::{
-    eth_block::FullReceipt, BigInt, Block as EthBlock, BlockHeader, Uint64NestedArray,
+    chain_config::ChainConfig,
+    eth_block::FullReceipt,
+    transaction::{envelope_from_trace, signature_from_trace, transaction_from_trace},
+    BigInt, Block as EthBlock, BlockHeader, Uint64NestedArray,
 };
 pub use prost_wkt_types::Timestamp;
 pub use solana::Block as SolBlock;

@@ -11,6 +11,7 @@
 #![allow(clippy::doc_lazy_continuation)]
 
 pub mod access;
+pub mod chain_config;
 pub mod eth_block;
 pub mod log;
 pub mod transaction;
