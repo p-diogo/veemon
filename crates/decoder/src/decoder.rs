@@ -8,7 +8,8 @@ use std::{
 
 use crate::{dbin::read_block_from_reader, error::DecoderError, DbinFile, DbinHeader};
 use firehose_protos::{
-    BigInt, BlockHeader, BstreamBlock, EthBlock as Block, SolBlock, Timestamp, Uint64NestedArray,
+    BigInt, BlockHeader, BstreamBlock, ChainConfig, EthBlock as Block, SolBlock, Timestamp,
+    Uint64NestedArray,
 };
 use parquet::{
     file::reader::{FileReader, SerializedFileReader},
@@ -144,6 +145,26 @@ pub fn read_blocks_from_reader<R: Read>(
     reader: R,
     compression: Compression,
 ) -> Result<Vec<AnyBlock>, DecoderError> {
+    read_blocks_from_reader_with_config(reader, compression, &ChainConfig::mainnet())
+}
+
+/// Read blocks from a flat file reader, verifying them against `chain_config`.
+///
+/// Same as [`read_blocks_from_reader`], but for flat files from a network other
+/// than Ethereum mainnet. The chain id and the Byzantium activation height both
+/// change the bytes that get hashed, so reading a Sepolia or Hoodi file with
+/// mainnet parameters reports every block as unverified.
+///
+/// # Arguments
+///
+/// * `reader`: A readable source of the file contents, implementing the [`Read`] trait.
+/// * `compression`: The compression type applied to the flat file's data, if any.
+/// * `chain_config`: Parameters of the network the file came from.
+pub fn read_blocks_from_reader_with_config<R: Read>(
+    reader: R,
+    compression: Compression,
+    chain_config: &ChainConfig,
+) -> Result<Vec<AnyBlock>, DecoderError> {
     let mut file_contents: Box<dyn Read> = match compression {
         Compression::Zstd => Box::new(Cursor::new(zstd::decode_all(reader)?)),
         Compression::None => Box::new(reader),
@@ -156,7 +177,7 @@ pub fn read_blocks_from_reader<R: Read>(
         .into_iter()
         .map(|message| {
             let block = decode_block_from_bytes(&message, content_type.clone())?;
-            let (verified, number) = block_is_verified(&block);
+            let (verified, number) = block_is_verified(&block, chain_config);
             if !verified {
                 Err(DecoderError::VerificationFailed {
                     block_number: number,
@@ -173,7 +194,7 @@ pub fn read_blocks_from_reader<R: Read>(
 /// tree roots). This is a check that the contents of the block are correct,
 /// but does not validate the inclusion of the Block in the chain's
 /// history (as in crates/header-accumulator).
-fn block_is_verified(block: &AnyBlock) -> (bool, u64) {
+fn block_is_verified(block: &AnyBlock, chain_config: &ChainConfig) -> (bool, u64) {
     match block {
         // Validate the transactions and receipts in the Block by
         // reconstructing the transactions and receipts trees and
@@ -181,14 +202,14 @@ fn block_is_verified(block: &AnyBlock) -> (bool, u64) {
         AnyBlock::Evm(eth_block) => {
             let block_number = eth_block.number;
             if block_number != 0 {
-                if !eth_block.receipt_root_is_verified() {
+                if !eth_block.receipt_root_is_verified_with(chain_config) {
                     error!(
                         "Receipt root verification failed for block {}",
                         block_number
                     );
                     return (false, block_number);
                 }
-                if !eth_block.transaction_root_is_verified() {
+                if !eth_block.transaction_root_is_verified_with(chain_config) {
                     error!(
                         "Transaction root verification failed for block {}",
                         block_number
@@ -292,6 +313,25 @@ pub fn stream_blocks(
     reader: Reader,
     end_block: EndBlock,
 ) -> Result<impl Iterator<Item = AnyBlock>, DecoderError> {
+    stream_blocks_with_config(reader, end_block, &ChainConfig::mainnet())
+}
+
+/// Get an iterator of decoded blocks from a reader, verified against `chain_config`.
+///
+/// Same as [`stream_blocks`], but for streams from a network other than Ethereum
+/// mainnet. Reading a non-mainnet stream with mainnet parameters fails every
+/// block's verification, so every block is skipped.
+///
+/// # Arguments
+///
+/// * `reader`: A [`Reader`] enum that specifies the source of the block data.
+/// * `end_block`: Specifies the block number at which to stop streaming.
+/// * `chain_config`: Parameters of the network the stream came from.
+pub fn stream_blocks_with_config(
+    reader: Reader,
+    end_block: EndBlock,
+    chain_config: &ChainConfig,
+) -> Result<impl Iterator<Item = AnyBlock>, DecoderError> {
     let mut current_block_number = 0;
 
     let mut reader = reader.into_reader()?;
@@ -307,7 +347,7 @@ pub fn stream_blocks(
             Ok(message) => {
                 match decode_block_from_bytes(&message, content_type.clone()) {
                     Ok(block) => {
-                        let (verified, number) = block_is_verified(&block);
+                        let (verified, number) = block_is_verified(&block, chain_config);
                         current_block_number = number;
                         if verified {
                             blocks.push(block);
