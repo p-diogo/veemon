@@ -6,7 +6,7 @@
 //! Demonstrates how to fetch a single block from Ethereum firehose.
 
 use firehose_client::{Chain, FirehoseClient};
-use vee::EthBlock as Block;
+use firehose_protos::EthBlock as Block;
 
 #[tokio::main]
 async fn main() {

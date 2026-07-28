@@ -854,10 +854,7 @@ mod tests {
 
         let error = SignedAuthorization::try_from(&auth).unwrap_err();
 
-        assert!(matches!(
-            error,
-            ProtosError::SetCodeAuthorizationInvalid(_)
-        ));
+        assert!(matches!(error, ProtosError::SetCodeAuthorizationInvalid(_)));
     }
 
     #[test]
