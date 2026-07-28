@@ -18,8 +18,8 @@ use tracing::debug;
 use crate::error::ProtosError;
 
 use super::{
-    transaction_trace::Type, BigInt, CallType, SetCodeAuthorization, TransactionReceipt,
-    TransactionTrace,
+    chain_config::ChainConfig, transaction_trace::Type, BigInt, CallType, SetCodeAuthorization,
+    TransactionReceipt, TransactionTrace,
 };
 
 impl From<Type> for TxType {
@@ -112,22 +112,54 @@ fn ecdsa_component_to_u256(bytes: &[u8], component: EcdsaComponent) -> Result<U2
     })
 }
 
-/// Ethereum mainnet chain ID.
-pub const CHAIN_ID: ChainId = 1;
+/// What a transaction's `v` value says about its signature.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SignatureV {
+    /// The chain id `v` commits to, present only for EIP-155 legacy
+    /// transactions. Typed transactions carry the chain id in their own field,
+    /// and pre-EIP-155 transactions commit to none.
+    chain_id: Option<ChainId>,
+    odd_parity: bool,
+}
 
-/// Determines the chain ID for legacy Ethereum transactions based on the `v` value in the transaction trace.
+/// Interprets an EIP-155 `v` against the network being read.
 ///
-/// In Ethereum, the `v` value within a transaction's signature component can indicate whether the transaction
-/// is a legacy (pre-EIP-155) transaction or an EIP-155 transaction that includes a chain ID. Legacy transactions
-/// have `v` values of `27` or `28`, which do not encode a chain ID. For such transactions, this function returns `None`.
-/// For non-legacy transactions where `v` encodes a chain ID, this function returns the constant mainnet chain ID.
+/// The three cases are disjoint:
 ///
-fn get_legacy_chain_id(trace: &TransactionTrace) -> Option<ChainId> {
-    let v = trace.v();
-    if v == 27 || v == 28 {
-        None
-    } else {
-        Some(CHAIN_ID)
+/// - `0`/`1` — the y-parity of a typed (EIP-2718) transaction.
+/// - `27`/`28` — a pre-EIP-155 legacy transaction, committing to no chain id.
+/// - `>= 35` — an EIP-155 legacy transaction, where `v = chain_id * 2 + 35 + parity`.
+///
+/// The EIP-155 case is checked against `cfg`: a mismatch means the trace does
+/// not belong to the network the caller named, and continuing would silently
+/// produce a wrong transaction root rather than an error.
+fn parse_v(v: u64, cfg: &ChainConfig) -> Result<SignatureV, ProtosError> {
+    match v {
+        0 | 1 => Ok(SignatureV {
+            chain_id: None,
+            odd_parity: v == 1,
+        }),
+        27 | 28 => Ok(SignatureV {
+            chain_id: None,
+            odd_parity: v == 28,
+        }),
+        v if v >= 35 => {
+            let chain_id = (v - 35) / 2;
+            if chain_id != cfg.chain_id {
+                return Err(ProtosError::ChainIdMismatch {
+                    expected: cfg.chain_id,
+                    found: chain_id,
+                });
+            }
+            Ok(SignatureV {
+                chain_id: Some(chain_id),
+                odd_parity: (v - 35) % 2 == 1,
+            })
+        }
+        _ => Err(ProtosError::TraceSignatureInvalid(
+            EcdsaComponent::V.to_string(),
+            v.to_string(),
+        )),
     }
 }
 
@@ -137,44 +169,35 @@ impl TransactionTrace {
         self.status == 1
     }
 
-    fn parity(&self) -> Result<bool, ProtosError> {
-        // Extract the first byte of the V value (Ethereum's V value).
-        let v = self.v();
-
-        let parity = match v {
-            // V values 0 and 1 directly indicate Y parity.
-            0 | 1 => v == 1,
-
-            // V values 27 and 28 are commonly used in Ethereum and indicate Y parity.
-            27 | 28 => v - 27 == 1,
-
-            // V values 37 and 38 are less common but still valid and represent Y parity.
-            37 | 38 => v - 37 == 1,
-
-            // If V is outside the expected range, return an error.
-            _ => {
-                return Err(ProtosError::TraceSignatureInvalid(
-                    EcdsaComponent::V.to_string(),
-                    v.to_string(),
-                ))
-            }
-        };
-
-        Ok(parity)
-    }
-
     pub(crate) fn receipt(&self) -> Result<&TransactionReceipt, ProtosError> {
         self.receipt
             .as_ref()
             .ok_or(ProtosError::TransactionTraceMissingReceipt)
     }
 
-    fn v(&self) -> u8 {
-        if self.v.is_empty() {
-            0
-        } else {
-            self.v[0]
+    /// Reads the raw `v` field as a big-endian integer.
+    ///
+    /// Firehose writes it as Go `big.Int` bytes, which are big-endian with
+    /// leading zeros stripped, so the field is 0 to 8 bytes wide in practice.
+    /// An EIP-155 `v` is `chain_id * 2 + 35 + parity`, so on any chain with an
+    /// id above 110 it does not fit in one byte: Sepolia's is 22,310,257 or
+    /// 22,310,258, four bytes wide. Reading only the first byte, as this used
+    /// to, silently mis-parsed every legacy transaction off mainnet.
+    fn v(&self) -> Result<u64, ProtosError> {
+        if self.v.len() > 8 {
+            return Err(ProtosError::TraceSignatureInvalid(
+                EcdsaComponent::V.to_string(),
+                hex::encode(&self.v),
+            ));
         }
+
+        let mut buf = [0u8; 8];
+        buf[8 - self.v.len()..].copy_from_slice(&self.v);
+        Ok(u64::from_be_bytes(buf))
+    }
+
+    fn signature_v(&self, cfg: &ChainConfig) -> Result<SignatureV, ProtosError> {
+        parse_v(self.v()?, cfg)
     }
 }
 
@@ -228,22 +251,29 @@ impl TryFrom<&TransactionTrace> for Address {
     }
 }
 
+/// Rebuilds a transaction's ECDSA signature, reading `v` against `cfg`.
+pub fn signature_from_trace(
+    trace: &TransactionTrace,
+    cfg: &ChainConfig,
+) -> Result<Signature, ProtosError> {
+    use EcdsaComponent::*;
+
+    // R and S are big-endian integers that may be shorter than 32 bytes,
+    // because the producer strips their leading zero bytes. See
+    // `ecdsa_component_to_u256`.
+    let r = ecdsa_component_to_u256(&trace.r, R)?;
+    let s = ecdsa_component_to_u256(&trace.s, S)?;
+
+    Ok(Signature::new(r, s, trace.signature_v(cfg)?.odd_parity))
+}
+
 impl TryFrom<&TransactionTrace> for Signature {
     type Error = ProtosError;
 
+    /// Reads the trace as a mainnet transaction. Use [`signature_from_trace`]
+    /// for any other network.
     fn try_from(trace: &TransactionTrace) -> Result<Self, Self::Error> {
-        use EcdsaComponent::*;
-
-        // R and S are big-endian integers that may be shorter than 32 bytes,
-        // because the producer strips their leading zero bytes. See
-        // `ecdsa_component_to_u256`.
-        let r = ecdsa_component_to_u256(&trace.r, R)?;
-        let s = ecdsa_component_to_u256(&trace.s, S)?;
-
-        // Extract the Y parity from the V value.
-        let odd_y_parity = trace.parity()?;
-
-        Ok(Signature::new(r, s, odd_y_parity))
+        signature_from_trace(trace, &ChainConfig::mainnet())
     }
 }
 
@@ -258,10 +288,16 @@ impl TryFrom<&TransactionTrace> for reth_primitives::TxType {
     }
 }
 
-impl TryFrom<&TransactionTrace> for Transaction {
-    type Error = ProtosError;
-
-    fn try_from(trace: &TransactionTrace) -> Result<Self, Self::Error> {
+/// Rebuilds a transaction from its trace as it was signed on `cfg`'s network.
+///
+/// The chain id is part of the signed payload of every typed transaction and of
+/// every EIP-155 legacy transaction, so this is what makes the reconstructed
+/// transaction root correct off mainnet.
+pub fn transaction_from_trace(
+    trace: &TransactionTrace,
+    cfg: &ChainConfig,
+) -> Result<Transaction, ProtosError> {
+    {
         let tx_type = reth_primitives::TxType::try_from(trace)?;
         let nonce = trace.nonce;
         let gas_price = get_u128_or_default(&trace.gas_price)?;
@@ -269,10 +305,13 @@ impl TryFrom<&TransactionTrace> for Transaction {
         let to = TxKind::try_from(trace)?;
         let value = Uint::from(get_u128_or_default(&trace.value)?);
         let input = Bytes::copy_from_slice(trace.input.as_slice());
+        let chain_id = cfg.chain_id;
 
         let transaction: Transaction = match tx_type {
             TxType::Legacy => Transaction::Legacy(TxLegacy {
-                chain_id: get_legacy_chain_id(trace),
+                // Pre-EIP-155 transactions commit to no chain id at all, and
+                // adding one would change the payload that was signed.
+                chain_id: trace.signature_v(cfg)?.chain_id,
                 nonce,
                 gas_price,
                 gas_limit,
@@ -281,7 +320,7 @@ impl TryFrom<&TransactionTrace> for Transaction {
                 input,
             }),
             TxType::Eip2930 => Transaction::Eip2930(TxEip2930 {
-                chain_id: CHAIN_ID,
+                chain_id,
                 nonce,
                 gas_price,
                 gas_limit,
@@ -291,7 +330,7 @@ impl TryFrom<&TransactionTrace> for Transaction {
                 input,
             }),
             TxType::Eip1559 => Transaction::Eip1559(TxEip1559 {
-                chain_id: CHAIN_ID,
+                chain_id,
                 nonce,
                 gas_limit,
                 max_fee_per_gas: get_u128_or_default(&trace.max_fee_per_gas)?,
@@ -302,7 +341,7 @@ impl TryFrom<&TransactionTrace> for Transaction {
                 input,
             }),
             TxType::Eip4844 => Transaction::Eip4844(TxEip4844 {
-                chain_id: CHAIN_ID,
+                chain_id,
                 nonce,
                 gas_limit,
                 max_fee_per_gas: get_u128_or_default(&trace.max_fee_per_gas)?,
@@ -315,7 +354,7 @@ impl TryFrom<&TransactionTrace> for Transaction {
                 input,
             }),
             TxType::Eip7702 => Transaction::Eip7702(TxEip7702 {
-                chain_id: CHAIN_ID,
+                chain_id,
                 nonce,
                 gas_limit,
                 max_fee_per_gas: get_u128_or_default(&trace.max_fee_per_gas)?,
@@ -335,6 +374,16 @@ impl TryFrom<&TransactionTrace> for Transaction {
         };
 
         Ok(transaction)
+    }
+}
+
+impl TryFrom<&TransactionTrace> for Transaction {
+    type Error = ProtosError;
+
+    /// Reads the trace as a mainnet transaction. Use [`transaction_from_trace`]
+    /// for any other network.
+    fn try_from(trace: &TransactionTrace) -> Result<Self, Self::Error> {
+        transaction_from_trace(trace, &ChainConfig::mainnet())
     }
 }
 
@@ -359,12 +408,14 @@ fn repeated_bytes_to_b256(repeated_bytes: &[Vec<u8>]) -> Result<Vec<B256>, Proto
         .collect()
 }
 
-impl TryFrom<&TransactionTrace> for EthereumTxEnvelope<TxEip4844> {
-    type Error = ProtosError;
-
-    fn try_from(trace: &TransactionTrace) -> Result<Self, Self::Error> {
-        let tx = Transaction::try_from(trace)?;
-        let signature = Signature::try_from(trace)?;
+/// Rebuilds the signed transaction envelope for `cfg`'s network.
+pub fn envelope_from_trace(
+    trace: &TransactionTrace,
+    cfg: &ChainConfig,
+) -> Result<EthereumTxEnvelope<TxEip4844>, ProtosError> {
+    {
+        let tx = transaction_from_trace(trace, cfg)?;
+        let signature = signature_from_trace(trace, cfg)?;
         let hash = FixedBytes::<32>::from_slice(trace.hash.as_slice());
 
         let envelope = match tx {
@@ -386,6 +437,16 @@ impl TryFrom<&TransactionTrace> for EthereumTxEnvelope<TxEip4844> {
         };
 
         Ok(envelope)
+    }
+}
+
+impl TryFrom<&TransactionTrace> for EthereumTxEnvelope<TxEip4844> {
+    type Error = ProtosError;
+
+    /// Reads the trace as a mainnet transaction. Use [`envelope_from_trace`]
+    /// for any other network.
+    fn try_from(trace: &TransactionTrace) -> Result<Self, Self::Error> {
+        envelope_from_trace(trace, &ChainConfig::mainnet())
     }
 }
 
@@ -473,18 +534,189 @@ mod tests {
         assert!(matches!(result, Err(ProtosError::KzgVersionedHashInvalid)));
     }
 
+    /// The EIP-155 `v` table, across the three networks with presets.
+    ///
+    /// Sepolia's and Hoodi's values are the ones a single-byte read cannot
+    /// represent at all: 11155111 * 2 + 35 = 22,310,257, four bytes wide.
     #[test]
-    fn test_get_legacy_chain_id() {
-        let mut trace = TransactionTrace {
+    fn parse_v_table() {
+        let mainnet = ChainConfig::mainnet();
+        let sepolia = ChainConfig::sepolia();
+        let hoodi = ChainConfig::hoodi();
+
+        // Typed (EIP-2718) transactions: y-parity, no chain id.
+        for (v, odd) in [(0u64, false), (1, true)] {
+            for cfg in [&mainnet, &sepolia, &hoodi] {
+                assert_eq!(
+                    parse_v(v, cfg).unwrap(),
+                    SignatureV {
+                        chain_id: None,
+                        odd_parity: odd
+                    }
+                );
+            }
+        }
+
+        // Pre-EIP-155 legacy: no chain id on any network.
+        for (v, odd) in [(27u64, false), (28, true)] {
+            for cfg in [&mainnet, &sepolia, &hoodi] {
+                assert_eq!(
+                    parse_v(v, cfg).unwrap(),
+                    SignatureV {
+                        chain_id: None,
+                        odd_parity: odd
+                    }
+                );
+            }
+        }
+
+        // EIP-155 legacy: v = chain_id * 2 + 35 + parity.
+        let cases = [
+            (&mainnet, 37u64, 1u64, false),
+            (&mainnet, 38, 1, true),
+            (&sepolia, 22_310_257, 11_155_111, false),
+            (&sepolia, 22_310_258, 11_155_111, true),
+            (&hoodi, 1_120_131, 560_048, false),
+            (&hoodi, 1_120_132, 560_048, true),
+        ];
+        for (cfg, v, chain_id, odd) in cases {
+            assert_eq!(
+                parse_v(v, cfg).unwrap(),
+                SignatureV {
+                    chain_id: Some(chain_id),
+                    odd_parity: odd
+                },
+                "v = {v}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_v_rejects_a_chain_id_the_config_does_not_name() {
+        // A Sepolia transaction read as mainnet must fail loudly rather than
+        // reconstruct against the wrong chain id and yield a wrong root.
+        let error = parse_v(22_310_257, &ChainConfig::mainnet()).unwrap_err();
+
+        assert!(matches!(
+            error,
+            ProtosError::ChainIdMismatch {
+                expected: 1,
+                found: 11_155_111
+            }
+        ));
+    }
+
+    #[test]
+    fn parse_v_rejects_reserved_values() {
+        // 2..=26 and 29..=34 encode nothing.
+        for v in [2u64, 26, 29, 34] {
+            assert!(matches!(
+                parse_v(v, &ChainConfig::mainnet()).unwrap_err(),
+                ProtosError::TraceSignatureInvalid(_, _)
+            ));
+        }
+    }
+
+    /// The raw field is big-endian, so a multi-byte `v` must read as one
+    /// integer rather than as its first byte.
+    #[test]
+    fn v_field_is_read_big_endian() {
+        // 22,310,257 = 0x01546D71.
+        let trace = TransactionTrace {
+            v: vec![0x01, 0x54, 0x6d, 0x71],
+            ..Default::default()
+        };
+        assert_eq!(trace.v().unwrap(), 22_310_257);
+
+        // An absent v is zero, matching Go's big.Int.Bytes() for zero.
+        let empty = TransactionTrace::default();
+        assert_eq!(empty.v().unwrap(), 0);
+
+        let too_wide = TransactionTrace {
+            v: vec![0xff; 9],
+            ..Default::default()
+        };
+        assert!(too_wide.v().is_err());
+    }
+
+    /// A Sepolia legacy transaction reconstructs with Sepolia's chain id, and
+    /// the same trace read as mainnet is refused.
+    #[test]
+    fn legacy_transaction_takes_chain_id_from_config() {
+        let trace = TransactionTrace {
+            r#type: Type::TrxTypeLegacy as i32,
+            nonce: 1,
+            gas_price: Some(BigInt { bytes: vec![1] }),
+            gas_limit: 21000,
+            to: Address::from_slice(&[0x02; 20]).to_vec(),
+            value: Some(BigInt { bytes: vec![5] }),
+            calls: vec![Call::default()],
+            r: vec![0x01; 32],
+            s: vec![0x02; 32],
+            v: vec![0x01, 0x54, 0x6d, 0x71],
+            hash: vec![0; 32],
+            ..Default::default()
+        };
+
+        let tx = transaction_from_trace(&trace, &ChainConfig::sepolia()).unwrap();
+        match tx {
+            Transaction::Legacy(tx) => assert_eq!(tx.chain_id, Some(11_155_111)),
+            _ => panic!("Expected Legacy transaction"),
+        }
+
+        assert!(matches!(
+            transaction_from_trace(&trace, &ChainConfig::mainnet()).unwrap_err(),
+            ProtosError::ChainIdMismatch { .. }
+        ));
+    }
+
+    /// Pre-EIP-155 transactions commit to no chain id, on any network.
+    #[test]
+    fn pre_eip155_legacy_transaction_has_no_chain_id() {
+        let trace = TransactionTrace {
+            r#type: Type::TrxTypeLegacy as i32,
+            gas_price: Some(BigInt { bytes: vec![1] }),
+            to: Address::from_slice(&[0x02; 20]).to_vec(),
+            calls: vec![Call::default()],
+            r: vec![0x01; 32],
+            s: vec![0x02; 32],
             v: vec![27],
             ..Default::default()
         };
-        // For 27 and 28, no chain ID
-        assert_eq!(get_legacy_chain_id(&trace), None);
 
-        trace.v = vec![37];
-        // Check chain ID for other cases
-        assert_eq!(get_legacy_chain_id(&trace), Some(CHAIN_ID));
+        for cfg in [ChainConfig::mainnet(), ChainConfig::sepolia()] {
+            match transaction_from_trace(&trace, &cfg).unwrap() {
+                Transaction::Legacy(tx) => assert_eq!(tx.chain_id, None),
+                _ => panic!("Expected Legacy transaction"),
+            }
+        }
+    }
+
+    /// Typed transactions carry the chain id in their own field, taken straight
+    /// from the config rather than from `v`.
+    #[test]
+    fn typed_transactions_take_chain_id_from_config() {
+        let trace = TransactionTrace {
+            r#type: Type::TrxTypeDynamicFee as i32,
+            max_fee_per_gas: Some(BigInt { bytes: vec![1] }),
+            max_priority_fee_per_gas: Some(BigInt { bytes: vec![1] }),
+            gas_limit: 21000,
+            to: Address::from_slice(&[0x02; 20]).to_vec(),
+            calls: vec![Call::default()],
+            r: vec![0x01; 32],
+            s: vec![0x02; 32],
+            v: vec![1],
+            ..Default::default()
+        };
+
+        match transaction_from_trace(&trace, &ChainConfig::sepolia()).unwrap() {
+            Transaction::Eip1559(tx) => assert_eq!(tx.chain_id, 11_155_111),
+            _ => panic!("Expected Eip1559 transaction"),
+        }
+        match transaction_from_trace(&trace, &ChainConfig::hoodi()).unwrap() {
+            Transaction::Eip1559(tx) => assert_eq!(tx.chain_id, 560_048),
+            _ => panic!("Expected Eip1559 transaction"),
+        }
     }
 
     #[test]
@@ -528,10 +760,10 @@ mod tests {
         let signature = Signature::try_from(&trace).unwrap();
         assert_eq!(signature.r(), U256::from(1));
         assert_eq!(signature.s(), U256::from(1));
-        assert!(!trace.parity().unwrap());
+        assert!(!signature.v());
 
         trace.v = vec![28];
-        assert!(trace.parity().unwrap());
+        assert!(Signature::try_from(&trace).unwrap().v());
     }
 
     #[test]
