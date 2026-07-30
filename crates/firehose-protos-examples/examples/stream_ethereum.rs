@@ -5,8 +5,8 @@
 //!
 //! This example demonstrates how to stream Ethereum blocks using the Firehose client.
 use firehose_client::{Chain, FirehoseClient};
+use firehose_protos::EthBlock as Block;
 use futures::StreamExt;
-use vee::EthBlock as Block;
 
 #[tokio::main]
 async fn main() {

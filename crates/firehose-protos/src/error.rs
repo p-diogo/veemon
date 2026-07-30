@@ -22,6 +22,16 @@ pub enum ProtosError {
     #[error("Block conversion error")]
     BlockConversionError,
 
+    /// A transaction's EIP-155 `v` encodes a different chain than the one the
+    /// caller asked to verify against.
+    #[error("chain ID mismatch: verifying against chain {expected}, but transaction signature encodes chain {found}")]
+    ChainIdMismatch {
+        /// Chain ID of the [`crate::ChainConfig`] in use.
+        expected: u64,
+        /// Chain ID recovered from the transaction's `v` value.
+        found: u64,
+    },
+
     /// Converted block missing block header.
     #[error("BlockHeaderMissing")]
     BlockHeaderMissing,
@@ -77,6 +87,10 @@ pub enum ProtosError {
     /// Invalid log topic.
     #[error("Invalid log topic: {0}")]
     LogTopicInvalid(String),
+
+    /// Invalid EIP-7702 set-code authorization tuple.
+    #[error("Invalid set-code authorization: {0}")]
+    SetCodeAuthorizationInvalid(String),
 
     /// Missing signed Beacon block header message.
     #[error("Null SignedBeaconBlockHeader Message")]

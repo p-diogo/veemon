@@ -294,6 +294,9 @@ struct HeaderRecordWithNumber {
 impl TryFrom<&Block> for HeaderRecordWithNumber {
     type Error = DecoderError;
 
+    // Upstream deprecated `total_difficulty` but still populates it, and the
+    // pre-merge accumulator's HeaderRecord is defined in terms of it.
+    #[allow(deprecated)]
     fn try_from(block: &Block) -> Result<Self, Self::Error> {
         Ok(HeaderRecordWithNumber {
             block_hash: block.hash.clone(),

@@ -2736,6 +2736,7 @@ version = "0.6.1"
 dependencies = [
  "alloy-consensus",
  "alloy-eip2930",
+ "alloy-eip7702",
  "alloy-primitives",
  "alloy-rlp",
  "firehose-rs",
@@ -2764,7 +2765,6 @@ dependencies = [
  "futures",
  "hex",
  "tokio",
- "vee",
 ]
 
 [[package]]

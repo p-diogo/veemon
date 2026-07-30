@@ -7,7 +7,7 @@
 
 use beacon_protos::{Block as BeaconBlock, Body};
 use firehose_client::{Chain, FirehoseClient};
-use vee::EthBlock;
+use firehose_protos::EthBlock;
 
 #[tokio::main]
 async fn main() {

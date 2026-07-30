@@ -2,7 +2,19 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #![deny(missing_docs)]
-#![doc = include_str!("../README.md")]
+// Both worked examples in the README import the firehose-gated re-exports
+// (`read_blocks_from_reader`, `AnyBlock`, `Compression`), so they only compile
+// as doctests when that feature is on. Including the README unconditionally
+// made a default-feature `cargo test` fail on documentation it cannot build.
+#![cfg_attr(feature = "firehose", doc = include_str!("../README.md"))]
+#![cfg_attr(
+    not(feature = "firehose"),
+    doc = "Verifiable Extraction for Blockchain data.
+
+This crate exposes the interfaces from other crates in veemon. Enable the
+`firehose` feature for the Firehose flat-file reader and for the worked
+examples in this crate's README."
+)]
 
 // 🚀✨ Main Re-exports ✨🚀
 

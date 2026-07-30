@@ -14,4 +14,3 @@ firehose-protos.workspace = true
 futures.workspace = true
 hex.workspace = true
 tokio.workspace = true
-vee.workspace = true

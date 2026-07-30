@@ -23,3 +23,9 @@ arbitrum-ve.workspace = true
 
 [dev-dependencies]
 tree_hash.workspace = true
+
+# This example uses the firehose-only re-exports (`read_blocks_from_reader`,
+# `AnyBlock`, `Compression`), so it cannot build with vee's default features.
+[[example]]
+name = "verify_blocks_from_dbin"
+required-features = ["firehose"]

@@ -112,6 +112,12 @@ SPDX-FileCopyrightText = "2024- Semiotic AI, Inc."
 SPDX-License-Identifier = "Apache-2.0"
 
 [[annotations]]
+path = "**.binpb"
+precedence = "aggregate"
+SPDX-FileCopyrightText = "2024- Semiotic AI, Inc."
+SPDX-License-Identifier = "Apache-2.0"
+
+[[annotations]]
 path = "**.svg"
 precedence = "aggregate"
 SPDX-FileCopyrightText = "2024- Semiotic AI, Inc."

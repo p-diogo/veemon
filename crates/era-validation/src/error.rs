@@ -134,6 +134,16 @@ pub enum EthereumPosEraError {
     #[error("invalid era start: slot {0} is not a multiple of 8192")]
     InvalidEraStart(SlotNumber),
 
+    #[error(
+        "era {era} predates capella; historical summaries start at era {first_post_capella_era}"
+    )]
+    PreCapellaEra {
+        /// Era the caller supplied
+        era: EraNumber,
+        /// First era covered by the historical summaries on this network
+        first_post_capella_era: EraNumber,
+    },
+
     #[error("invalid block summary root for era {era}: expected {expected}, got {actual}")]
     InvalidBlockSummaryRoot {
         era: EraNumber,
